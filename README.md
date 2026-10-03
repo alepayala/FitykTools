@@ -57,7 +57,7 @@ All keys, grouped as in `fityk_config.lua`. Defaults shown in parentheses.
 * `exclude_regions` (`{}`) — list of `{lower, upper}` X-ranges to punch out of the window (spikes, cosmic rays, unwanted peaks). Example: `{{20, 25}, {100, 110}}`.
 
 ### 3. Dataset selection
-* `first_dataset`, `last_dataset` (`0`, `0`) — range of dataset indices (`@0`, `@1`, …) to fit; `last_dataset = 0` means "to the end".
+* `first_dataset`, `last_dataset` (`0`, `0`) — range of dataset indices (`@0`, `@1`, …) to fit; `last_dataset = 0` means "to the end". The range applies to fitting only: the report, `.xy` export, normalization, baseline subtraction and replot always cover every loaded dataset.
 
 ### 4. Report layout
 * `error_columns` (`true`) — uncertainty column next to each parameter (`eCenter`, `eHeight`, …); a list of custom names is accepted with a manual `parameter_names`; `false` disables.
@@ -72,9 +72,10 @@ All keys, grouped as in `fityk_config.lua`. Defaults shown in parentheses.
 
 ### 5. Output files
 * `report_output_file` (`""`) — `""` prints to screen only; a filename saves to disk and prints.
+* **Where outputs go:** the report, `.xy` files and session file are written to the **folder of the first loaded dataset** (not Fityk's working directory, which in the GUI is often the install or Documents folder). An absolute path in `report_output_file`/`session_output_file` is used as given.
 * `append_range_to_report_name` (`false`) — appends the fitting range to the report **and** session filenames (e.g. `parameters_report_450-1800.txt`). The suffix uses only shell-safe characters (no brackets or commas), so the names work in PowerShell, glob patterns, etc.
 * `output_delimiter` (`"TAB"`) — `"TAB"` or `"CSV"`.
-* `auto_plot` (`false`) — launch `plot_fityk_table.py` (or a bundled `.exe`) automatically after the report is saved, without blocking Fityk.
+* `auto_plot` (`false`) — launch `plot_fityk_table.py` (or a bundled `.exe` on Windows) automatically after the report is saved, without blocking Fityk. On Linux/macOS it runs `python3` in the background.
 * `save_session` (`false`) + `session_output_file` (`"fityk_session.fit"`) — save the complete Fityk session (data + models + fitted parameters) after processing. Reopening it restores every fitted spectrum exactly as it was: `exec 'fityk_session.fit'`.
 
 ### 6. Model & fitting control
@@ -103,6 +104,8 @@ s01.dat  24.7222   0.0030    41.8108  0.7019    65454.1  ...  292.71  0.994383  
 
 Missing values (a peak absent in a dataset, or a parameter the function type doesn't have) appear as `-` in their own cell — columns never shift or misalign.
 
+Values are written with 8 significant digits (uncertainties with 6), so small quantities are never rounded to zero. A parameter whose name already ends in a digit gets a `_` before the peak number (`a1_2` = parameter `a1` of peak 2), so the peak number can always be parsed back.
+
 **XY data files** (`mode = "full_process_and_save"`) — one file per dataset, ready for plotting the data, the total fit, and the fit decomposition together: the original `x` and `y` in the first two columns, the total fit `F(x)` in the third, and one column per fit component (background included). `F(x)` is always the exact sum of all `F_i(x)`, and every point of the spectrum is exported (active or not):
 
 ```text
@@ -124,6 +127,7 @@ python plot_fityk_table.py parameters_report_450-1800.txt
 
 * Detects the delimiter automatically (or reads it from the `fityk_config.lua` next to the report).
 * Saves and opens `<report>_matrix.png`; reports of different fitting ranges each get their own PNG.
+* Parameter rows follow the report's column order (so `center` comes first).
 * Options: `--x-column temperature`, `--output plot.png`, `--delimiter csv`, `--no-errors`, `--no-open`.
 * When error bars are larger than the spread of the values, each subplot rescales its y-axis to the data's own range so noisy points don't hide the real trend.
 * Set `auto_plot = true` in the config to launch it automatically after each run.

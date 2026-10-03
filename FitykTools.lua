@@ -2,8 +2,8 @@
 Fityk Batch Processing Script
 
 Author:      Alejandro Pedro Ayala, Federal University of Ceará
-Version:     3.10
-Last Updated: 2026-07-11
+Version:     3.11
+Last Updated: 2026-10-02
 
 Description:
 This script provides a comprehensive framework for batch processing spectral data in Fityk.
@@ -22,7 +22,7 @@ Instructions:
 ]]
 
 -- Keep in sync with the 'Version:' line in the header above.
-local SCRIPT_VERSION = "3.10"
+local SCRIPT_VERSION = "3.11"
 local UPDATE_URL = "https://raw.githubusercontent.com/alepayala/FitykTools/main/FitykTools.lua"
 
 ------------------------------------------------------------
@@ -233,6 +233,40 @@ function BatchProcessor.getScriptDir()
     return "."
 end
 
+-- Helper: folder of the first loaded dataset's file (as Fityk reports it,
+-- possibly relative to the working directory), or nil when the data has no
+-- file (e.g. generated in Fityk) or sits directly in the working directory.
+function BatchProcessor.getDataDir()
+    local ok, fname = pcall(function() return F:get_info("filename", 0) end)
+    if ok and fname and #fname > 0 then
+        local d = fname:match("^(.*)[/\\]")
+        if d and #d > 0 then return d end
+    end
+    return nil
+end
+
+-- Helper: where an output file is written. Relative names are placed in the
+-- data folder (not Fityk's working directory, which in the GUI is often the
+-- install or Documents folder); absolute paths are used as given.
+function BatchProcessor.isAbsolutePath(path)
+    return path:match("^%a:[/\\]") ~= nil or path:match("^[/\\]") ~= nil
+end
+
+function BatchProcessor.outputPath(filename)
+    if BatchProcessor.isAbsolutePath(filename) then return filename end
+    local d = BatchProcessor.getDataDir()
+    if d then return d .. "/" .. filename end
+    return filename
+end
+
+-- Helper: report column label for parameter 'name' of peak 'k'. Names that
+-- already end in a digit (e.g. 'a1') get a '_' separator ('a1_2' instead of
+-- the ambiguous 'a12'), so the peak number can always be parsed back.
+function BatchProcessor.columnLabel(name, k)
+    if name:match("%d$") then return name .. "_" .. k end
+    return name .. k
+end
+
 -- Helper: closest valid config key to 'key', or nil if nothing is close
 -- enough to be a plausible typo.
 function BatchProcessor.suggestKey(key)
@@ -259,9 +293,6 @@ function BatchProcessor.getTemplateParamNames(template)
     local names = {}
     local status, val = pcall(function() return F:get_info(template) end)
     if status and val then
-        -- [DEBUG] Show get_info output for control
-        BatchProcessor.log("INFO", "get_info(" .. template .. ") -> " .. tostring(val))
-
         -- Extract parameters from signature (e.g. "Voigt(height, center, gwidth=...)").
         -- %b() matches the full balanced parenthesis group, so default values
         -- containing parentheses (e.g. "q=exp(...)") don't truncate the list;
@@ -394,12 +425,9 @@ function BatchProcessor.loadExternalConfig()
     local config_name = "fityk_config.lua"
     local candidates = {config_name}
 
-    local ok, fname = pcall(function() return F:get_info("filename", 0) end)
-    if ok and fname and #fname > 0 then
-        local data_dir = fname:match("^(.*)[/\\]")
-        if data_dir and #data_dir > 0 then
-            table.insert(candidates, data_dir .. "/" .. config_name)
-        end
+    local data_dir = BatchProcessor.getDataDir()
+    if data_dir then
+        table.insert(candidates, data_dir .. "/" .. config_name)
     end
 
     local info = debug.getinfo(1, "S")
@@ -495,7 +523,7 @@ function BatchProcessor.setLimits()
     else
         -- Disable all, then enable only in range
         F:execute("@*: A = a and not a")
-        F:execute(string.format("@*: A = a or (%f < x and x < %f)", UserConfig.x_min, UserConfig.x_max))
+        F:execute(string.format("@*: A = a or (%.17g < x and x < %.17g)", UserConfig.x_min, UserConfig.x_max))
     end
 
     -- Punch out any excluded regions on top of the range above, without
@@ -505,7 +533,7 @@ function BatchProcessor.setLimits()
             local lo, hi = region[1], region[2]
             if lo and hi then
                 if lo > hi then lo, hi = hi, lo end
-                F:execute(string.format("@*: A = a and not (%f < x and x < %f)", lo, hi))
+                F:execute(string.format("@*: A = a and not (%.17g < x and x < %.17g)", lo, hi))
             end
         end
     end
@@ -517,7 +545,7 @@ function BatchProcessor.normalize()
         local base = F:calculate_expr("min(y)", n)
         local max_y = F:calculate_expr("max(y)", n)
         if max_y > base then
-            F:execute(string.format("@%d: Y = (Y - %f)/(%f - %f)", n, base, max_y, base))
+            F:execute(string.format("@%d: Y = (Y - %.17g)/(%.17g - %.17g)", n, base, max_y, base))
         end
     end)
 end
@@ -641,6 +669,7 @@ function BatchProcessor.batchFit()
 
     local first = UserConfig.first_dataset or 0
     local last_good = nil
+    local warned_no_good = false
 
     BatchProcessor.forEachDataset(function(n)
         BatchProcessor.log("INFO", "Fitting Dataset: " .. n)
@@ -653,6 +682,10 @@ function BatchProcessor.batchFit()
                 source = first
             elseif UserConfig.model_propagation ~= "none" then -- "previous"
                 source = last_good or (n - 1)
+                if not last_good and UserConfig.sanity_check and not warned_no_good then
+                    warned_no_good = true
+                    BatchProcessor.log("WARN", string.format("No dataset has passed the sanity check yet; copying the model from dataset %d anyway. Check the starting model of dataset %d.", n - 1, first))
+                end
             end
         end
         if source then
@@ -709,16 +742,19 @@ function BatchProcessor.saveAllData()
 
         -- Never overwrite the dataset's own source data file: if the
         -- generated name collides with it, add a '_fit' suffix.
+        local outfile = BatchProcessor.outputPath(filename)
         local ok_src, src = pcall(function() return F:get_info("filename", n) end)
         if ok_src and src and #src > 0 then
-            local src_base = src:match("[^/\\]+$") or src
-            if filename:lower() == src_base:lower() then
+            local function norm(p) return p:gsub("\\", "/"):lower() end
+            if norm(outfile) == norm(src) then
                 filename = string.format("%d_%s_fit.xy", n, base)
+                outfile = BatchProcessor.outputPath(filename)
                 BatchProcessor.log("WARN", string.format(
                     "Dataset %d: output name would overwrite the source data file '%s'; saving as '%s' instead.",
-                    n, src_base, filename))
+                    n, src, outfile))
             end
         end
+        filename = outfile
 
         local components = F:get_components(n) or {}
         local header_cols = {"x", "y", "F(x)"}
@@ -751,10 +787,12 @@ end
 function BatchProcessor.generateReport()
     local dataset_count = F:get_dataset_count()
 
-    -- Helper to format numbers, using '-' for missing/not-applicable values
-    local function fmt(v)
+    -- Helper to format numbers, using '-' for missing/not-applicable values.
+    -- Significant digits (not fixed decimals), so small quantities such as
+    -- uncertainties or widths on a 1e-3 axis are not rounded to zero.
+    local function fmt(v, digits)
         if v then
-            return string.format("%.4f", v)
+            return string.format("%." .. (digits or 8) .. "g", v)
         else
             return "-"
         end
@@ -938,7 +976,7 @@ function BatchProcessor.generateReport()
     local delim = BatchProcessor.getDelimiter()
     local header_parts = {"File"}
     for _, col in ipairs(columnOrder) do
-        table.insert(header_parts, col.name .. col.k)
+        table.insert(header_parts, BatchProcessor.columnLabel(col.name, col.k))
         if UserConfig.error_columns then
             local err_name
             if manualHeaders and type(UserConfig.error_columns) == "table" then
@@ -947,7 +985,7 @@ function BatchProcessor.generateReport()
                 end
             end
             err_name = err_name or ("e" .. col.name:gsub("^%l", string.upper))
-            table.insert(header_parts, err_name .. col.k)
+            table.insert(header_parts, BatchProcessor.columnLabel(err_name, col.k))
         end
     end
     if UserConfig.report_fit_quality then
@@ -979,7 +1017,7 @@ function BatchProcessor.generateReport()
             table.insert(row_parts, fmt(val))
             if UserConfig.error_columns then
                 local err_val = peak and peak.errors[col.name]
-                table.insert(row_parts, fmt(err_val))
+                table.insert(row_parts, fmt(err_val, 6))
             end
         end
 
@@ -1008,8 +1046,9 @@ function BatchProcessor.generateReport()
     print("------------------------\n")
 
     if UserConfig.report_output_file and UserConfig.report_output_file ~= "" then
-        BatchProcessor.log("INFO", "Saving parameter report to '" .. UserConfig.report_output_file .. "'")
-        local file, err = io.open(UserConfig.report_output_file, "w")
+        local report_path = BatchProcessor.outputPath(UserConfig.report_output_file)
+        BatchProcessor.log("INFO", "Saving parameter report to '" .. report_path .. "'")
+        local file, err = io.open(report_path, "w")
         if file then
             for _, line in ipairs(report_lines) do
                 file:write(line .. "\n")
@@ -1025,28 +1064,31 @@ end
 
 
 -- Helper: Launch external plotter (non-blocking)
-function BatchProcessor.launchPlotter(report_file)
-    -- Determine working directory: prefer the dataset folder (if available),
-    -- otherwise use current working dir.
-    local function get_workdir()
-        -- Try to get filename for dataset 0
-        local ok, fname = pcall(function() return F:get_info("filename", 0) end)
-        if ok and fname and #fname > 0 then
-            local d = fname:match('^(.*)[/\\]')
-            if d and #d > 0 then return d end
-        end
-        -- Fallback to current process dir (cmd/PowerShell 'cd')
-        local p = io.popen("cd")
+-- 'report_name' is the configured report name; the report itself lives at
+-- BatchProcessor.outputPath(report_name), i.e. in the data folder unless an
+-- absolute path was given. The plotter runs inside the data folder, so it
+-- also finds the 'fityk_config.lua' next to the report.
+function BatchProcessor.launchPlotter(report_name)
+    local is_windows = package.config:sub(1, 1) == "\\"
+
+    -- The plotter is started in another directory, so a relative script
+    -- path (e.g. exec 'FitykTools.lua') must be made absolute first.
+    local function absolute(path)
+        if BatchProcessor.isAbsolutePath(path) then return path end
+        local p = io.popen(is_windows and "cd" or "pwd")
         if p then
             local cur = p:read("*l")
             p:close()
-            if cur and #cur > 0 then return cur end
+            if cur and #cur > 0 then return cur .. "/" .. path end
         end
-        return "."
+        return path
     end
 
-    local workdir = get_workdir()
-    local script_dir = BatchProcessor.getScriptDir()
+    local workdir = absolute(BatchProcessor.getDataDir() or ".")
+    if is_windows then workdir = workdir:gsub("/", "\\") end
+    local script_dir = absolute(BatchProcessor.getScriptDir())
+    -- Relative to workdir (the data folder), where the report was written.
+    local report_arg = report_name
 
     -- Prefer a bundled EXE named 'plot_fityk_table.exe' next to this script,
     -- otherwise look for 'plot_fityk_table.py'.
@@ -1060,17 +1102,22 @@ function BatchProcessor.launchPlotter(report_file)
     end
 
     local cmd
-    if exists(exe_path) then
-        cmd = string.format('start "" /D "%s" cmd /C ""%s" "%s""', workdir, exe_path, report_file)
+    if is_windows then
+        if exists(exe_path) then
+            cmd = string.format('start "" /D "%s" cmd /C ""%s" "%s""', workdir, exe_path, report_arg)
+        elseif exists(py_path) then
+            -- Use system python on PATH
+            cmd = string.format('start "" /D "%s" cmd /C "python "%s" "%s""', workdir, py_path, report_arg)
+        end
     elseif exists(py_path) then
-        -- Use system python on PATH
-        cmd = string.format('start "" /D "%s" cmd /C "python "%s" "%s""', workdir, py_path, report_file)
-    else
+        -- Background job ('&') so Fityk is not blocked.
+        cmd = string.format('cd "%s" && python3 "%s" "%s" >/dev/null 2>&1 &', workdir, py_path, report_arg)
+    end
+    if not cmd then
         error("No plotter found next to script: looked for 'plot_fityk_table.exe' and 'plot_fityk_table.py' in " .. tostring(script_dir))
     end
 
     BatchProcessor.log("INFO", "Launching plotter (non-blocking): " .. cmd)
-    -- Non-blocking launch; Windows 'start' returns immediately.
     os.execute(cmd)
 end
 
@@ -1147,6 +1194,7 @@ function BatchProcessor.saveSession()
     local fname = UserConfig.session_output_file
     if not fname or fname == "" then fname = "fityk_session.fit" end
     local ok, err = pcall(function()
+        fname = BatchProcessor.outputPath(fname)
         F:execute(string.format("info state > '%s'", fname))
     end)
     if ok then

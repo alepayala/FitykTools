@@ -8,6 +8,7 @@ FitykTools.lua, where columns often look like:
 - center1, eCenter1
 - height2, eHeight2
 - hwhm3, eHwhm3
+- a1_2, eA1_2 (parameter names ending in a digit get a "_" separator)
 
 Usage examples:
     python plot_fityk_table.py parameters_report.txt --delimiter tab --x-column x --output fityk_matrix.png
@@ -25,7 +26,12 @@ from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 
 
-PARAM_RE = re.compile(r"^(?P<error>e)?(?P<name>[A-Za-z_][A-Za-z0-9_]*?)(?P<peak>\d+)$")
+# Error columns are "e" + capitalized parameter name (eCenter1), so the "e"
+# prefix only counts when an uppercase letter follows - otherwise parameters
+# such as "eta1" would be misread as the error of "ta". Parameter names
+# ending in a digit are written with a "_" before the peak number
+# ("a1_2" = parameter a1 of peak 2).
+PARAM_RE = re.compile(r"^(?P<error>e(?=[A-Z]))?(?P<name>[A-Za-z_][A-Za-z0-9_]*?)_?(?P<peak>\d+)$")
 
 # Fit-quality columns produced by FitykTools (report_fit_quality = true).
 # They end in a digit, so without special handling PARAM_RE would misread
@@ -240,7 +246,9 @@ def build_series_map(header: Sequence[str], data_rows: Sequence[Sequence[str]], 
             entry["value_col"] = col_idx
 
     valid_keys = sorted(series_map.keys(), key=lambda item: (item[0], item[1]))
-    param_names = sorted({param for param, _ in valid_keys})
+    # Parameter rows follow their first appearance in the header, so the
+    # report's own order (e.g. center first) is kept in the plot.
+    param_names = list(dict.fromkeys(param for param, _ in series_map))
     peaks = sorted({peak for _, peak in valid_keys})
     return param_names, peaks, {key: series_map[key] for key in valid_keys}, quality_cols
 

@@ -66,6 +66,7 @@ return {
     ------------------------------------------------------------------
 
     -- Range of dataset indices to fit (as shown in Fityk: @0, @1, ...).
+    -- (Fitting only: the report and exports always cover all datasets.)
     first_dataset = 0,   -- first index to fit
     last_dataset = 0,    -- last index to fit; 0 = continue to the end
 
@@ -128,6 +129,8 @@ return {
 
     -- Parameter report file. "" prints to the screen only;
     -- a filename saves to disk AND prints to the screen.
+    -- All output files (report, .xy, session) are written to the folder
+    -- of the first loaded spectrum; an absolute path is used as given.
     report_output_file = "parameters_report.txt",
 
     -- If true, the fitting range is appended to the report AND session
