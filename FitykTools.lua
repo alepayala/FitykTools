@@ -2,7 +2,7 @@
 Fityk Batch Processing Script
 
 Author:      Alejandro Pedro Ayala, Federal University of Ceará
-Version:     3.13
+Version:     3.14
 Last Updated: 2026-12-11
 
 Description:
@@ -22,7 +22,7 @@ Instructions:
 ]]
 
 -- Keep in sync with the 'Version:' line in the header above.
-local SCRIPT_VERSION = "3.13"
+local SCRIPT_VERSION = "3.14"
 local UPDATE_URL = "https://raw.githubusercontent.com/alepayala/FitykTools/main/FitykTools.lua"
 
 ------------------------------------------------------------
@@ -130,6 +130,13 @@ local UserConfig = {
     -- "first":    always the first fitted dataset (first_dataset)
     -- "none":     no copying; each dataset must already have its own model
     model_propagation = "previous",
+
+    -- If true, links between parameters of the source model are kept when
+    -- it is copied to the next dataset: a variable shared by several peaks
+    -- (e.g. %b.hwhm = %a.hwhm, or $w used by both) or used in formulas
+    -- (e.g. center = $c + $d) stays shared in every dataset. Fityk's own
+    -- copy() would silently turn them into independent parameters.
+    preserve_links = true,
 
     -- If true, appends fit-quality columns to each report row:
     -- rChi2 (= WSSR/DoF, reduced chi-square), R2 and DoF.
@@ -692,6 +699,150 @@ function BatchProcessor.checkFitSanity(n)
     return true
 end
 
+-- Helper: formula of variable 'name' (without '$'), e.g. "~325", "$c+$d"
+-- or "1.2", taken from Fityk's "$name = <formula> = <value> [domain]" info.
+function BatchProcessor.varFormula(name)
+    local ok, info = pcall(function() return F:get_info("$" .. name) end)
+    if not ok or not info then return nil end
+    local rest = info:match("^%$[%w_]+%s*=%s*(.*)$")
+    if not rest then return nil end
+    return rest:match("^(.*)%s=%s[^=]*$") or rest
+end
+
+-- Helper: adds 'name' and every variable its formula depends on to 'set'.
+function BatchProcessor.collectVarClosure(name, set)
+    if set[name] then return end
+    set[name] = true
+    local formula = BatchProcessor.varFormula(name)
+    if formula then
+        for ref in formula:gmatch("%$([%w_]+)") do
+            BatchProcessor.collectVarClosure(ref, set)
+        end
+    end
+end
+
+-- Helper: set of all variables used (directly or through formulas) by the
+-- functions of dataset n.
+function BatchProcessor.modelVariables(n)
+    local set = {}
+    local components = F:get_components(n) or {}
+    for i = 0, #components - 1 do
+        local func = components[i]
+        for _, pname in ipairs(BatchProcessor.getTemplateParamNames(func:get_template_name())) do
+            local ok, vname = pcall(function() return func:var_name(pname) end)
+            if ok and vname then BatchProcessor.collectVarClosure(vname, set) end
+        end
+    end
+    return set
+end
+
+-- Helper: delete the variables in 'set' that are no longer used by anything.
+-- Fityk refuses to delete a variable still in use, so only orphans go; a
+-- few passes are needed because an orphan can itself hold other orphans.
+function BatchProcessor.deleteUnusedVariables(set)
+    for _ = 1, 4 do
+        local deleted = false
+        for name in pairs(set) do
+            if pcall(function() F:execute("delete $" .. name) end) then
+                set[name] = nil
+                deleted = true
+            end
+        end
+        if not deleted then break end
+    end
+end
+
+-- Core: rebuild, in dataset 'dst', the links between parameters that exist
+-- in dataset 'src' (its model source). Fityk's copy() duplicates variables
+-- PER FUNCTION, so a variable shared by two peaks ("same width", "fixed
+-- splitting": %b.center = $c + $d, ...) becomes independent in the copy.
+-- Walking both models in parallel, every source variable is mapped to ONE
+-- variable of the copy, and parameters/formulas that pointed to duplicates
+-- are redirected to it. Returns the number of redirections made.
+function BatchProcessor.relinkModel(src, dst)
+    local comps_s = F:get_components(src) or {}
+    local comps_d = F:get_components(dst) or {}
+    if #comps_s ~= #comps_d then return 0 end
+
+    local map = {}        -- source variable -> its variable in the copy
+    local discarded = {}  -- duplicates in the copy that were replaced
+    local relinked = 0
+
+    local function resolve(vs, vt)
+        if map[vs] then
+            if map[vs] ~= vt then BatchProcessor.collectVarClosure(vt, discarded) end
+            return map[vs]
+        end
+        map[vs] = vt
+
+        local fs, ft = BatchProcessor.varFormula(vs), BatchProcessor.varFormula(vt)
+        if not fs or not ft then return vt end
+        local refs_s = {}
+        for ref in fs:gmatch("%$([%w_]+)") do table.insert(refs_s, ref) end
+        if #refs_s == 0 then return vt end
+        local _, n_refs_t = ft:gsub("%$[%w_]+", "")
+        if n_refs_t ~= #refs_s then return vt end -- not the same formula; leave as is
+
+        -- The copy keeps the formula, so references pair up in order.
+        local k, changed = 0, false
+        local new_formula = ft:gsub("%$([%w_]+)", function(ref_t)
+            k = k + 1
+            local r = resolve(refs_s[k], ref_t)
+            if r ~= ref_t then changed = true end
+            return "$" .. r
+        end)
+        if changed then
+            F:execute(string.format("$%s = %s", vt, new_formula))
+            relinked = relinked + 1
+        end
+        return vt
+    end
+
+    for i = 0, #comps_s - 1 do
+        local fs, fd = comps_s[i], comps_d[i]
+        if fs:get_template_name() == fd:get_template_name() then
+            for _, pname in ipairs(BatchProcessor.getTemplateParamNames(fs:get_template_name())) do
+                local ok, err = pcall(function()
+                    local vs, vt = fs:var_name(pname), fd:var_name(pname)
+                    local r = resolve(vs, vt)
+                    if r ~= vt then
+                        F:execute(string.format("%%%s.%s = $%s", fd.name, pname, r))
+                        relinked = relinked + 1
+                    end
+                end)
+                if not ok then
+                    BatchProcessor.log("WARN", string.format(
+                        "Dataset %d: could not restore the link of '%s' in %%%s: %s", dst, pname, fd.name, tostring(err)))
+                end
+            end
+        end
+    end
+
+    BatchProcessor.deleteUnusedVariables(discarded)
+    return relinked
+end
+
+-- Core: copy the model (and zero-shift) of dataset 'source' into dataset n,
+-- keeping the links between parameters (see relinkModel) and removing the
+-- variables of the model that n had before, when nothing else uses them.
+BatchProcessor._relinkedDatasets = 0
+function BatchProcessor.copyModel(n, source)
+    local old_vars = BatchProcessor.modelVariables(n)
+    F:execute(string.format("@%d.F = copy(@%d.F)", n, source))
+    -- Also propagate the zero-shift (x-correction) function list
+    F:execute(string.format("@%d.Z = copy(@%d.Z)", n, source))
+
+    if UserConfig.preserve_links then
+        local ok, res = pcall(BatchProcessor.relinkModel, source, n)
+        if not ok then
+            BatchProcessor.log("WARN", string.format("Dataset %d: could not restore parameter links: %s", n, tostring(res)))
+        elseif res > 0 then
+            BatchProcessor._relinkedDatasets = BatchProcessor._relinkedDatasets + 1
+        end
+    end
+    BatchProcessor.deleteUnusedVariables(old_vars)
+end
+
 -- Core: Batch Fit
 function BatchProcessor.batchFit()
     BatchProcessor.log("INFO", "Starting batch fit...")
@@ -737,8 +888,7 @@ function BatchProcessor.batchFit()
             if source then
                 BatchProcessor.log("INFO", string.format(
                     "Dataset %d (first_dataset) has no model; starting from the model of dataset %d.", n, source))
-                F:execute(string.format("@%d.F = copy(@%d.F)", n, source))
-                F:execute(string.format("@%d.Z = copy(@%d.Z)", n, source))
+                BatchProcessor.copyModel(n, source)
                 source = nil -- already copied
             end
         elseif n > 0 and n > first then
@@ -756,9 +906,7 @@ function BatchProcessor.batchFit()
             if source ~= n - 1 then
                 BatchProcessor.log("INFO", string.format("Copying model from dataset %d (last good) instead of %d.", source, n - 1))
             end
-            F:execute(string.format("@%d.F = copy(@%d.F)", n, source))
-            -- Also propagate the zero-shift (x-correction) function list
-            F:execute(string.format("@%d.Z = copy(@%d.Z)", n, source))
+            BatchProcessor.copyModel(n, source)
         end
 
         -- Check if model exists (has components) before fitting to avoid "No parametrized functions" error
@@ -780,6 +928,12 @@ function BatchProcessor.batchFit()
             BatchProcessor.log("WARN", "Dataset " .. n .. " has no functions. Skipping fit.")
         end
     end, UserConfig.first_dataset, UserConfig.last_dataset)
+
+    if BatchProcessor._relinkedDatasets > 0 then
+        BatchProcessor.log("INFO", string.format(
+            "Links between parameters (shared/compound variables) of the source model were kept in %d dataset(s).",
+            BatchProcessor._relinkedDatasets))
+    end
 
     if fitted_count == 0 and F:get_dataset_count() > 0 then
         BatchProcessor.log("ERROR", "==============================================================")

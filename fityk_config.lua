@@ -172,6 +172,13 @@ return {
     --   "none"     - no copying; every dataset must already have a model
     model_propagation = "previous",
 
+    -- Keep the links between parameters when the model is copied to the
+    -- next dataset: a variable shared by several peaks (same width for
+    -- two peaks, $w used by both) or used in formulas (center = $c + $d,
+    -- height = %a.height * 0.5) stays linked in every dataset. With
+    -- false, Fityk's own copy turns them into independent parameters.
+    preserve_links = true,
+
     -- After each fit, reject obviously broken results: a peak center
     -- outside the data range, or a width that collapsed to ~0 or grew
     -- beyond the whole spectrum. Rejected datasets are reported and are
