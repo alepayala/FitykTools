@@ -2,8 +2,8 @@
 Fityk Batch Processing Script
 
 Author:      Alejandro Pedro Ayala, Federal University of Ceará
-Version:     3.11
-Last Updated: 2026-10-02
+Version:     3.12
+Last Updated: 2026-12-11
 
 Description:
 This script provides a comprehensive framework for batch processing spectral data in Fityk.
@@ -22,7 +22,7 @@ Instructions:
 ]]
 
 -- Keep in sync with the 'Version:' line in the header above.
-local SCRIPT_VERSION = "3.11"
+local SCRIPT_VERSION = "3.12"
 local UPDATE_URL = "https://raw.githubusercontent.com/alepayala/FitykTools/main/FitykTools.lua"
 
 ------------------------------------------------------------
@@ -66,7 +66,9 @@ local UserConfig = {
     -- Example: exclude_regions = {{20, 25}, {100, 110}}
     exclude_regions = {},
 
-    -- Dataset index range for fitting.
+    -- Dataset index range for fitting. The starting model is taken from
+    -- 'first_dataset' itself or, if it has no functions, from the nearest
+    -- earlier dataset that has (e.g. model on @0 and first_dataset = 1).
     first_dataset = 0,   -- First dataset index to fit.
     last_dataset = 0,    -- Last dataset index to fit (0 = fit to the end).
 
@@ -670,14 +672,36 @@ function BatchProcessor.batchFit()
     local first = UserConfig.first_dataset or 0
     local last_good = nil
     local warned_no_good = false
+    local fitted_count = 0
+
+    local function hasModel(n)
+        local c = F:get_components(n)
+        return c ~= nil and #c > 0
+    end
 
     BatchProcessor.forEachDataset(function(n)
         BatchProcessor.log("INFO", "Fitting Dataset: " .. n)
 
-        -- Pick the source model to copy into this dataset (never for the
-        -- first one processed, which must already carry its own model).
+        -- Pick the source model to copy into this dataset. The first one
+        -- processed normally carries its own model; if it has none (typical
+        -- case: the model was built on @0 and first_dataset = 1), the model
+        -- is taken from the nearest earlier dataset that has one.
         local source = nil
-        if n > 0 and n > first then
+        if n == first and n > 0 and UserConfig.model_propagation ~= "none" and not hasModel(n) then
+            for m = n - 1, 0, -1 do
+                if hasModel(m) then
+                    source = m
+                    break
+                end
+            end
+            if source then
+                BatchProcessor.log("INFO", string.format(
+                    "Dataset %d (first_dataset) has no model; starting from the model of dataset %d.", n, source))
+                F:execute(string.format("@%d.F = copy(@%d.F)", n, source))
+                F:execute(string.format("@%d.Z = copy(@%d.Z)", n, source))
+                source = nil -- already copied
+            end
+        elseif n > 0 and n > first then
             if UserConfig.model_propagation == "first" then
                 source = first
             elseif UserConfig.model_propagation ~= "none" then -- "previous"
@@ -702,6 +726,7 @@ function BatchProcessor.batchFit()
         if components and #components > 0 then
             BatchProcessor.applyBounds(n)
             F:execute(string.format("fit @%d", n))
+            fitted_count = fitted_count + 1
             if not UserConfig.sanity_check or BatchProcessor.checkFitSanity(n) then
                 last_good = n
             else
@@ -711,6 +736,14 @@ function BatchProcessor.batchFit()
             BatchProcessor.log("WARN", "Dataset " .. n .. " has no functions. Skipping fit.")
         end
     end, UserConfig.first_dataset, UserConfig.last_dataset)
+
+    if fitted_count == 0 and F:get_dataset_count() > 0 then
+        BatchProcessor.log("ERROR", "==============================================================")
+        BatchProcessor.log("ERROR", "NOTHING WAS FITTED: no model (functions) was found to start from.")
+        BatchProcessor.log("ERROR", string.format(
+            "Build the model on dataset @%d (first_dataset) or on an earlier one, then run again.", first))
+        BatchProcessor.log("ERROR", "==============================================================")
+    end
 end
 
 -- Core: Replot

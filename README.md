@@ -57,7 +57,7 @@ All keys, grouped as in `fityk_config.lua`. Defaults shown in parentheses.
 * `exclude_regions` (`{}`) — list of `{lower, upper}` X-ranges to punch out of the window (spikes, cosmic rays, unwanted peaks). Example: `{{20, 25}, {100, 110}}`.
 
 ### 3. Dataset selection
-* `first_dataset`, `last_dataset` (`0`, `0`) — range of dataset indices (`@0`, `@1`, …) to fit; `last_dataset = 0` means "to the end". The range applies to fitting only: the report, `.xy` export, normalization, baseline subtraction and replot always cover every loaded dataset.
+* `first_dataset`, `last_dataset` (`0`, `0`) — range of dataset indices (`@0`, `@1`, …) to fit; `last_dataset = 0` means "to the end". The starting model is taken from `first_dataset` itself or, if it has no functions, from the nearest earlier dataset that has one (e.g. model on `@0` and `first_dataset = 1`). The range applies to fitting only: the report, `.xy` export, normalization, baseline subtraction and replot always cover every loaded dataset.
 
 ### 4. Report layout
 * `error_columns` (`true`) — uncertainty column next to each parameter (`eCenter`, `eHeight`, …); a list of custom names is accepted with a manual `parameter_names`; `false` disables.

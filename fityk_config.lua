@@ -67,6 +67,9 @@ return {
 
     -- Range of dataset indices to fit (as shown in Fityk: @0, @1, ...).
     -- (Fitting only: the report and exports always cover all datasets.)
+    -- The starting model comes from 'first_dataset' itself or, if it has
+    -- no functions, from the nearest earlier dataset that has one (e.g.
+    -- model already fitted on @0 and first_dataset = 1).
     first_dataset = 0,   -- first index to fit
     last_dataset = 0,    -- last index to fit; 0 = continue to the end
 
