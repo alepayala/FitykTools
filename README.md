@@ -15,6 +15,7 @@ See the script in action: **[FitykTools.mp4](FitykTools.mp4)** (Download to view
 | `FitykTools.lua` | The batch-processing script. Also the authoritative reference of all configuration keys and their defaults. |
 | `fityk_config.lua` | The file you actually edit day to day: a per-data-folder configuration that overrides the defaults. Fully optional and partial — any key you delete falls back to the built-in default. |
 | `plot_fityk_table.py` | Python tool that turns the parameter report into a grid of plots (one subplot per parameter/peak pair). |
+| `fityk_batch.py` (+ `fityk_batch.cmd`) | Runs the whole batch from the command line with `cfityk`, without opening the Fityk GUI. See [Running from the command line](#running-from-the-command-line). |
 
 ## Quick Start
 
@@ -117,6 +118,37 @@ x	y	F(x)	F_1(x)	F_2(x) ...
 Files are named `<index>_<title>.xy`, using only the last path segment of the dataset title; the index prefix guarantees unique names even when titles repeat. The script never overwrites a dataset's own source data file: if the generated name would collide with it, the output is saved as `<index>_<title>_fit.xy` instead and a warning is logged.
 
 **Session file** (`save_session = true`) — a single `.fit` file that restores the whole fitted batch in Fityk, months later, with one `exec`.
+
+## Running from the command line
+
+`fityk_batch.py` runs the same batch without the GUI, using `cfityk` (the console program installed together with Fityk). Requires Python 3; no extra packages.
+
+```bash
+python fityk_batch.py C:\data\raman
+```
+
+On Windows, `fityk_batch.cmd` is a shortcut for the same command (`fityk_batch C:\data\raman`).
+
+The data folder must contain:
+
+* **the spectra** — `*.txt` by default; they are loaded in natural order (`T20K` before `T100K`) as `@0`, `@1`, …;
+* **the starting model**, `model.fit`, in one of two forms:
+  * a **Fityk session** saved from the GUI: load the first spectrum, build the model, then *Session → Save Session* as `model.fit`. Only the model is taken from it (custom function definitions, variables, functions and their links); the data always comes from the files;
+  * a **plain Fityk script** that builds the model on `@0`, e.g. `@0: guess Linear` / `@0: F += Lorentzian(height=~30000, center=~325, hwhm=~1.5)`;
+* optionally **`fityk_config.lua`** — fitting region, report options, etc., exactly as in the GUI workflow.
+
+Everything else works as in the GUI: the report (and `.xy`/session files, if enabled) is written to the data folder, and `auto_plot = true` opens the parameter plots. Set `save_session = true` to get a session file you can open in the GUI afterwards to inspect every fit.
+
+The console shows the FitykTools messages and a final count of warnings/errors; the complete `cfityk` output is saved to `fityk_batch.log` in the data folder. The exit code is non-zero when anything failed, so the command can be chained in scripts.
+
+Options:
+
+* `-p "*.dat"` — which files are spectra (repeatable). Earlier reports, `.xy`, `.fit`, `.lua`, `.png` and `.log` files are never loaded as spectra.
+* `-x "*_ref.txt"` — files to leave out (repeatable).
+* `-m peaks.fit` — another model file.
+* `--cfityk <path>` — location of `cfityk` when it is not on `PATH` or in `Program Files\Fityk`.
+* `--dry-run` — print the Fityk script that would be run, without running it.
+* `-v` — show the complete `cfityk` output.
 
 ## Plotting Tool
 
