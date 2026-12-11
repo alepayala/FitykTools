@@ -141,7 +141,68 @@ Everything else works as in the GUI: the report (and `.xy`/session files, if ena
 
 The console shows the FitykTools messages and a final count of warnings/errors; the complete `cfityk` output is saved to `fityk_batch.log` in the data folder. The exit code is non-zero when anything failed, so the command can be chained in scripts.
 
-Options:
+### The `model.fit` file — a short tutorial
+
+`model.fit` is a text file with Fityk commands that describes the **starting model of the first spectrum** (`@0`). FitykTools fits it and propagates it to the rest of the series. There are two ways to create it.
+
+**Option A — save it from the GUI (recommended).**
+
+1. Open Fityk and load only the first spectrum of the series.
+2. Build the model as usual: add the background and the peaks, link or lock parameters if needed, and fit until it looks right.
+3. *Session → Save Session*, saving the file as `model.fit` in the data folder.
+
+The session file is long, but only three of its sections are used; the settings, the embedded data points and the plot commands are ignored:
+
+```text
+# ------------  (un)defines  ------------
+define PVL(height, center, hwhm, ...) = ...     <- custom function types, if any
+
+# ------------  variables and functions  ------------
+$_1 = ~5309.43
+$_2 = ~-9.2997
+$_3 = ~32343.5
+$_4 = ~324.945
+$_5 = ~1.92336
+
+%_1 = Linear($_1, $_2)
+%_2 = Lorentzian($_3, $_4, $_5)
+
+# ------------  models  ------------
+@0: F = %_1 + %_2
+```
+
+**Option B — write it by hand.** Any file without those section headers is executed as a plain Fityk script, after all spectra are loaded. It only has to leave a model on `@0`:
+
+```text
+$w = ~1.5 [0.1:50]
+$c = ~325
+$d = ~15
+@0: F += Linear(a0=~700, a1=~0)
+@0: F += Lorentzian(height=~30000, center=$c, hwhm=$w)
+@0: F += Lorentzian(height=~300, center=$c+$d, hwhm=$w*2)
+```
+
+Or let Fityk guess the peaks: `@0: guess Linear` followed by `@0: guess Lorentzian [300:350]`.
+
+**Reading and editing the file:**
+
+| Syntax | Meaning |
+|---|---|
+| `$a = ~325` | free parameter, starting at 325 |
+| `$a = ~1.5 [0.1:50]` | free parameter with an allowed interval (needs a bound-aware `fitting_method`) |
+| `$a = 1.2` | locked parameter (no `~`) |
+| `$b = $c + $d` | linked parameter: follows the formula |
+| `%p = Lorentzian($h, $c, $w)` | a function; arguments follow the order of the type's parameters |
+| `@0: F = %p1 + %p2` | the model of the first spectrum |
+
+**Good to know:**
+
+* The model must be on `@0`, the first file in name order. Keep `first_dataset = 0` in `fityk_config.lua`, so that spectrum is fitted too.
+* Links and locked parameters are kept in every spectrum (`preserve_links = true`).
+* Custom function types must be defined before they are used: a saved session already carries their `define` lines; in a hand-written file, put the `define ...` line at the top (the `custom_functions` of the config are defined only after the model is loaded).
+* Check what will be executed, without running anything: `python fityk_batch.py C:\data\raman --dry-run`.
+
+### Options
 
 * `-p "*.dat"` — which files are spectra (repeatable). Earlier reports, `.xy`, `.fit`, `.lua`, `.png` and `.log` files are never loaded as spectra.
 * `-x "*_ref.txt"` — files to leave out (repeatable).
