@@ -2,7 +2,7 @@
 Fityk Batch Processing Script
 
 Author:      Alejandro Pedro Ayala, Federal University of Ceará
-Version:     3.12
+Version:     3.13
 Last Updated: 2026-12-11
 
 Description:
@@ -22,7 +22,7 @@ Instructions:
 ]]
 
 -- Keep in sync with the 'Version:' line in the header above.
-local SCRIPT_VERSION = "3.12"
+local SCRIPT_VERSION = "3.13"
 local UPDATE_URL = "https://raw.githubusercontent.com/alepayala/FitykTools/main/FitykTools.lua"
 
 ------------------------------------------------------------
@@ -80,7 +80,7 @@ local UserConfig = {
     sort_peaks_by_center = true,
 
     -- List of background function names to exclude from parameter reports.
-    background_function_names = {"Linear", "Quadratic"},
+    background_function_names = {"Constant", "Linear", "Quadratic", "Cubic", "Polynomial4", "Polynomial5", "Polynomial6"},
 
     -- List of parameter names to extract from each peak, applied identically
     -- to every peak column (e.g. {"center", "height", "hwhm"}).
@@ -356,6 +356,27 @@ function BatchProcessor.validateConfig()
         UserConfig.mode = new_mode
     end
 
+    local mp = UserConfig.model_propagation
+    if mp ~= "previous" and mp ~= "first" and mp ~= "none" then
+        BatchProcessor.log("WARN", string.format("Unknown model_propagation '%s' (use \"previous\", \"first\" or \"none\"); using \"previous\".", tostring(mp)))
+        UserConfig.model_propagation = "previous"
+    end
+
+    if type(UserConfig.x_min) ~= "number" or type(UserConfig.x_max) ~= "number" then
+        error("Config Error: 'x_min' and 'x_max' must be numbers (no quotes).")
+    end
+
+    local first, last = UserConfig.first_dataset or 0, UserConfig.last_dataset or 0
+    local count = F:get_dataset_count()
+    if type(first) ~= "number" or type(last) ~= "number" then
+        error("Config Error: 'first_dataset' and 'last_dataset' must be numbers (no quotes).")
+    end
+    if count > 0 and first > count - 1 then
+        BatchProcessor.log("WARN", string.format("first_dataset = %d but the last loaded dataset is @%d: nothing will be fitted.", first, count - 1))
+    elseif last > 0 and last < first then
+        BatchProcessor.log("WARN", string.format("last_dataset (%d) is smaller than first_dataset (%d): nothing will be fitted.", last, first))
+    end
+
     if type(UserConfig.error_columns) == "table" then
         if UserConfig.parameter_names and #UserConfig.parameter_names > 0 then
             if #UserConfig.error_columns ~= #UserConfig.parameter_names then
@@ -539,6 +560,20 @@ function BatchProcessor.setLimits()
             end
         end
     end
+
+    -- A window that leaves no active points (e.g. x_min/x_max outside the
+    -- data range) makes every fit a silent no-op: say so up front.
+    local empty = {}
+    for n = 0, F:get_dataset_count() - 1 do
+        local ok, cnt = pcall(function() return F:calculate_expr("count(a)", n) end)
+        local okn, total = pcall(function() return F:calculate_expr("count(1)", n) end)
+        if ok and cnt == 0 and okn and total > 0 then table.insert(empty, "@" .. n) end
+    end
+    if #empty > 0 then
+        BatchProcessor.log("WARN", string.format(
+            "No active points left in %d dataset(s) (%s) after applying x_min/x_max/exclude_regions; check the fitting region against the data range.",
+            #empty, table.concat(empty, ", ", 1, math.min(#empty, 10)) .. (#empty > 10 and ", ..." or "")))
+    end
 end
 
 -- Core: Normalize
@@ -629,6 +664,11 @@ function BatchProcessor.checkFitSanity(n)
             for _, pname in ipairs(paramNames) do
                 local st, val = pcall(function() return func:get_param_value(pname) end)
                 if st and val then
+                    if val ~= val then -- NaN
+                        BatchProcessor.log("WARN", string.format(
+                            "Sanity: dataset %d, %%%s %s is NaN.", n, func.name, pname))
+                        return false
+                    end
                     if pname == "center" and (val < xmin - margin or val > xmax + margin) then
                         BatchProcessor.log("WARN", string.format(
                             "Sanity: dataset %d, %%%s center=%.6g is outside the data range [%.6g, %.6g].",
@@ -725,9 +765,13 @@ function BatchProcessor.batchFit()
         local components = F:get_components(n)
         if components and #components > 0 then
             BatchProcessor.applyBounds(n)
-            F:execute(string.format("fit @%d", n))
-            fitted_count = fitted_count + 1
-            if not UserConfig.sanity_check or BatchProcessor.checkFitSanity(n) then
+            -- A failing fit (e.g. no fittable parameters) must not abort
+            -- the whole batch: report it and move on to the next dataset.
+            local fit_ok, fit_err = pcall(function() F:execute(string.format("fit @%d", n)) end)
+            if fit_ok then fitted_count = fitted_count + 1 end
+            if not fit_ok then
+                BatchProcessor.log("ERROR", string.format("Dataset %d: fit failed (%s); it will not be used as the model source for later datasets.", n, tostring(fit_err)))
+            elseif not UserConfig.sanity_check or BatchProcessor.checkFitSanity(n) then
                 last_good = n
             else
                 BatchProcessor.log("WARN", string.format("Dataset %d failed the sanity check; it will not be used as the model source for later datasets.", n))
@@ -739,7 +783,8 @@ function BatchProcessor.batchFit()
 
     if fitted_count == 0 and F:get_dataset_count() > 0 then
         BatchProcessor.log("ERROR", "==============================================================")
-        BatchProcessor.log("ERROR", "NOTHING WAS FITTED: no model (functions) was found to start from.")
+        BatchProcessor.log("ERROR", "NOTHING WAS FITTED. See the messages above; the usual cause is")
+        BatchProcessor.log("ERROR", "that no model (functions) was found to start from.")
         BatchProcessor.log("ERROR", string.format(
             "Build the model on dataset @%d (first_dataset) or on an earlier one, then run again.", first))
         BatchProcessor.log("ERROR", "==============================================================")
@@ -765,6 +810,7 @@ end
 -- component as its own column: x, y, F(x), F_1(x), F_2(x), ... where
 -- F(x) = sum of all F_i(x)).
 function BatchProcessor.saveAllData()
+    local saved = 0
     BatchProcessor.forEachDataset(function(n)
         local title = F:get_info("title", n)
         -- Titles inherit the full file path when data is loaded with one;
@@ -800,16 +846,41 @@ function BatchProcessor.saveAllData()
             table.insert(expr_cols, "%" .. func.name .. "(x)")
         end
 
-        -- Write header
-        local f_header = io.open(filename, "w")
-        if f_header then
-            f_header:write(table.concat(header_cols, "\t") .. "\n")
-            f_header:close()
+        -- Let Fityk write the columns (12 significant digits instead of its
+        -- default 6, which would truncate x values such as 80.037727), then
+        -- rewrite the file with the header and TAB separators, so header
+        -- and data rows use the same delimiter.
+        local ok, err = pcall(function()
+            F:execute(string.format("@%d: with numeric_format='%%.12g' print all: %s > '%s'",
+                n, table.concat(expr_cols, ", "), filename))
+        end)
+        if not ok then
+            BatchProcessor.log("ERROR", string.format("Dataset %d: could not save '%s': %s", n, filename, tostring(err)))
+            return
         end
 
-        -- Append data (using >> to append to the file we just created)
-        F:execute(string.format("@%d: print all: %s >> '%s'", n, table.concat(expr_cols, ", "), filename))
+        local lines = {}
+        local fin = io.open(filename, "r")
+        if fin then
+            for line in fin:lines() do
+                line = line:gsub("\r$", "")
+                if #line > 0 then
+                    table.insert(lines, (line:gsub("%s+", "\t")))
+                end
+            end
+            fin:close()
+        end
+        local fout = io.open(filename, "w")
+        if fout then
+            fout:write(table.concat(header_cols, "\t") .. "\n")
+            for _, line in ipairs(lines) do fout:write(line .. "\n") end
+            fout:close()
+            saved = saved + 1
+        else
+            BatchProcessor.log("ERROR", string.format("Dataset %d: could not write '%s'.", n, filename))
+        end
     end)
+    BatchProcessor.log("INFO", string.format("Saved %d .xy file(s) to '%s'.", saved, BatchProcessor.getDataDir() or "."))
 end
 
 -- Core: Generate Parameter Report
@@ -1064,7 +1135,9 @@ function BatchProcessor.generateReport()
                 rchi2 = wssr / dof
             end
             table.insert(row_parts, rchi2 and string.format("%.6g", rchi2) or "-")
-            table.insert(row_parts, (okr and r2) and string.format("%.6f", r2) or "-")
+            -- R2 of a dataset without a model is meaningless (Fityk still
+            -- returns a number), so it is only shown when DoF is available.
+            table.insert(row_parts, (okr and r2 and okd and dof) and string.format("%.6f", r2) or "-")
             table.insert(row_parts, (okd and dof) and string.format("%d", dof) or "-")
         end
 
@@ -1137,10 +1210,12 @@ function BatchProcessor.launchPlotter(report_name)
     local cmd
     if is_windows then
         if exists(exe_path) then
-            cmd = string.format('start "" /D "%s" cmd /C ""%s" "%s""', workdir, exe_path, report_arg)
+            -- '|| pause' keeps the console window open when the plotter
+            -- fails, so its error message can be read instead of vanishing.
+            cmd = string.format('start "" /D "%s" cmd /C ""%s" "%s" || pause"', workdir, exe_path, report_arg)
         elseif exists(py_path) then
             -- Use system python on PATH
-            cmd = string.format('start "" /D "%s" cmd /C "python "%s" "%s""', workdir, py_path, report_arg)
+            cmd = string.format('start "" /D "%s" cmd /C "python "%s" "%s" || pause"', workdir, py_path, report_arg)
         end
     elseif exists(py_path) then
         -- Background job ('&') so Fityk is not blocked.

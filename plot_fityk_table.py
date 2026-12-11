@@ -64,14 +64,23 @@ def normalize_delimiter(delimiter: str) -> str:
     return delimiter
 
 
-def detect_delimiter(path: Path) -> str:
+def detect_delimiter(path: Path, fallback: Optional[str] = None) -> str:
+    """Delimiter of the table, judged from its header line.
+
+    The file itself decides (the config next to it may have been edited
+    since the report was written); 'fallback' is used only when the header
+    is ambiguous.
+    """
     with path.open("r", encoding="utf-8-sig", newline="") as handle:
         sample = handle.read(4096)
+    header = next((line for line in sample.splitlines() if line.strip() and not line.lstrip().startswith("#")), "")
 
-    if "," in sample and "\t" not in sample:
+    if "," in header and "\t" not in header:
         return ","
-    if "\t" in sample and "," not in sample:
+    if "\t" in header and "," not in header:
         return "\t"
+    if fallback:
+        return fallback
 
     try:
         dialect = csv.Sniffer().sniff(sample, delimiters=",\t")
@@ -91,35 +100,24 @@ def load_fityk_config(table_path: Path) -> Dict[str, str]:
         return {}
 
     config: Dict[str, str] = {}
-    match = re.search(r'output_delimiter\s*=\s*"([^"]+)"', text)
+    # Anchored to the start of a line, so commented-out alternatives
+    # ("-- output_delimiter = ...") are not picked up.
+    match = re.search(r'^[ \t]*output_delimiter\s*=\s*"([^"]+)"', text, re.MULTILINE)
     if match:
         config["output_delimiter"] = match.group(1).strip().upper()
-
-    match = re.search(r'report_output_file\s*=\s*"([^"]*)"', text)
-    if match:
-        config["report_output_file"] = match.group(1).strip()
 
     return config
 
 
-def resolve_output_path(input_path: Path, requested_output: Optional[str], config: Dict[str, str]) -> Path:
+def resolve_output_path(input_path: Path, requested_output: Optional[str]) -> Path:
     if requested_output:
         output_path = Path(requested_output).expanduser()
         if not output_path.is_absolute():
             output_path = (input_path.parent / output_path).resolve()
         return output_path.with_suffix(".png") if output_path.suffix.lower() not in {".png", ".jpg", ".jpeg", ".svg", ".pdf"} else output_path
 
-    # Use the configured report name only when it refers to the very file being
-    # plotted. Otherwise (e.g. a report with the fitting range appended to its
-    # name), derive the image name from the input file itself, so reports of
-    # different ranges don't all overwrite the same PNG.
-    if config.get("report_output_file"):
-        output_path = Path(config["report_output_file"]).expanduser()
-        if output_path.name == input_path.name:
-            if not output_path.is_absolute():
-                output_path = (input_path.parent / output_path).resolve()
-            return output_path.with_suffix(".png") if output_path.suffix.lower() not in {".png", ".jpg", ".jpeg", ".svg", ".pdf"} else output_path
-
+    # Named after the report itself, so reports of different fitting ranges
+    # each get their own image.
     return input_path.with_name(f"{input_path.stem}_matrix.png")
 
 
@@ -178,13 +176,9 @@ def coerce_x_value(raw_value: object) -> object:
     text = str(raw_value).strip()
     if not text or text.lower() in {"nan", "none", "null", "na", "-"}:
         return None
-    try:
-        val = float(text)
-        if math.isnan(val) or math.isinf(val):
-            return None
-        return val
-    except ValueError:
-        return text
+    # The raw text is kept: whether the column is numeric or a set of
+    # category labels is decided for the column as a whole (plot_matrix).
+    return text
 
 
 def find_x_column(header: Sequence[str], requested: Optional[str], data_rows: Sequence[Sequence[str]]) -> Tuple[Optional[str], List[object]]:
@@ -285,30 +279,16 @@ def plot_matrix(x_values: Sequence[object], series_values: Dict[Tuple[str, int],
     fig, axes = plt.subplots(n_rows, n_cols, figsize=(3.2 * n_cols, 2.4 * n_rows), squeeze=False)
     fig.suptitle("Fityk parameter matrix")
 
-    numeric_x = []
+    # The x column is numeric only when EVERY label is a finite number;
+    # otherwise all labels (numeric-looking ones included) are categories,
+    # in order of appearance, so no row is ever dropped from the plots.
     category_labels: Optional[List[str]] = None
     category_map: Dict[str, int] = {}
-    if x_values:
-        numeric_candidate = True
-        for value in x_values:
-            if value is None:
-                numeric_x.append(float("nan"))
-                continue
-            if isinstance(value, (int, float)):
-                numeric_x.append(float(value))
-                continue
-            try:
-                numeric_x.append(float(value))
-            except (TypeError, ValueError):
-                numeric_candidate = False
-                text = str(value)
-                if text not in category_map:
-                    category_map[text] = len(category_map)
-                numeric_x.append(float(category_map[text]))
-        if not numeric_candidate:
-            category_labels = [label for label, _ in sorted(category_map.items(), key=lambda item: item[1])]
-        else:
-            category_labels = None
+    labels = [str(value) for value in x_values if value is not None]
+    if any(to_float(label) is None for label in labels):
+        for label in labels:
+            category_map.setdefault(label, len(category_map))
+        category_labels = list(category_map)
 
     def plot_cell(ax, values: Sequence[Optional[float]], errors: Sequence[Optional[float]], title: str) -> None:
         x_plot: List[float] = []
@@ -324,7 +304,7 @@ def plot_matrix(x_values: Sequence[object], series_values: Dict[Tuple[str, int],
                     continue
                 x_plot.append(float(x_coord))
             else:
-                x_plot.append(float(x_value))
+                x_plot.append(float(str(x_value)))
             y_plot.append(float(y_value))
             if e_value is not None:
                 err_plot.append(abs(float(e_value)))
@@ -403,11 +383,8 @@ def main() -> None:
     config = load_fityk_config(input_path)
     delimiter = normalize_delimiter(args.delimiter)
     if delimiter == "auto":
-        config_delimiter = config.get("output_delimiter")
-        if config_delimiter in {"TAB", "CSV"}:
-            delimiter = "\t" if config_delimiter == "TAB" else ","
-        else:
-            delimiter = detect_delimiter(input_path)
+        fallback = {"TAB": "\t", "CSV": ","}.get(config.get("output_delimiter", ""))
+        delimiter = detect_delimiter(input_path, fallback)
     header, data_rows = parse_table(input_path, delimiter)
 
     x_name, x_values = find_x_column(header, args.x_column, data_rows)
@@ -427,7 +404,7 @@ def main() -> None:
             if hname.lower() == canon:
                 quality_values[hname] = [to_float(row[idx]) if idx < len(row) else None for row in data_rows]
 
-    output_path = resolve_output_path(input_path, args.output, config)
+    output_path = resolve_output_path(input_path, args.output)
     plot_matrix(x_values, series_values, param_names, peaks, output_path, args.dpi, quality_values)
     if not args.no_open:
         open_output(output_path)

@@ -66,7 +66,7 @@ All keys, grouped as in `fityk_config.lua`. Defaults shown in parentheses.
 * `sort_peaks_by_center` (`true`) — order peaks left-to-right by center in each dataset, so "peak 1" means the same physical peak across rows.
 * `center_first` (`true`) — put `center` as the first column of each peak group when parameters are auto-detected.
 * `file_label_pattern` (`""`) — Lua pattern applied to each filename to build the `File` column, e.g. `"sample_(%d+)"` turns `sample_010.txt` into `010`.
-* `background_function_names` (`{"Linear", "Quadratic"}`) — function types fitted normally but left out of the report.
+* `background_function_names` (`{"Constant", "Linear", "Quadratic", "Cubic", "Polynomial4", "Polynomial5", "Polynomial6"}`) — function types fitted normally but left out of the report.
 * `report_fit_quality` (`true`) — append `rChi2` (= WSSR/DoF), `R2`, and `DoF` columns to every row; invaluable for spotting bad fits in long batches.
 * `track_peaks` (`false`) — when peaks move during a series: `false` re-sorts by center per dataset (crossing peaks swap columns); `true` uses nearest-neighbor tracking so each peak keeps its column through crossings.
 
@@ -106,7 +106,7 @@ Missing values (a peak absent in a dataset, or a parameter the function type doe
 
 Values are written with 8 significant digits (uncertainties with 6), so small quantities are never rounded to zero. A parameter whose name already ends in a digit gets a `_` before the peak number (`a1_2` = parameter `a1` of peak 2), so the peak number can always be parsed back.
 
-**XY data files** (`mode = "full_process_and_save"`) — one file per dataset, ready for plotting the data, the total fit, and the fit decomposition together: the original `x` and `y` in the first two columns, the total fit `F(x)` in the third, and one column per fit component (background included). `F(x)` is always the exact sum of all `F_i(x)`, and every point of the spectrum is exported (active or not):
+**XY data files** (`mode = "full_process_and_save"`) — one file per dataset, ready for plotting the data, the total fit, and the fit decomposition together: the original `x` and `y` in the first two columns, the total fit `F(x)` in the third, and one column per fit component (background included). `F(x)` is always the exact sum of all `F_i(x)`, and every point of the spectrum is exported (active or not). Columns are TAB-separated (header included) and written with 12 significant digits:
 
 ```text
 x	y	F(x)	F_1(x)	F_2(x) ...
@@ -125,7 +125,8 @@ Files are named `<index>_<title>.xy`, using only the last path segment of the da
 python plot_fityk_table.py parameters_report_450-1800.txt
 ```
 
-* Detects the delimiter automatically (or reads it from the `fityk_config.lua` next to the report).
+* Detects the delimiter from the report itself (the `fityk_config.lua` next to it is only a tie-break).
+* The x-axis is numeric when every `File` label is a number (e.g. temperatures extracted with `file_label_pattern`); otherwise all labels are shown as categories, in file order.
 * Saves and opens `<report>_matrix.png`; reports of different fitting ranges each get their own PNG.
 * Parameter rows follow the report's column order (so `center` comes first).
 * Options: `--x-column temperature`, `--output plot.png`, `--delimiter csv`, `--no-errors`, `--no-open`.

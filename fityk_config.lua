@@ -111,7 +111,7 @@ return {
 
     -- Function types treated as background: they are fitted normally
     -- but left out of the parameter report.
-    background_function_names = {"Linear", "Quadratic", "Cubic"},
+    background_function_names = {"Constant", "Linear", "Quadratic", "Cubic", "Polynomial4", "Polynomial5", "Polynomial6"},
 
     -- Add fit-quality columns to each row of the report:
     -- rChi2 (= WSSR/DoF, reduced chi-square), R2 and DoF.
